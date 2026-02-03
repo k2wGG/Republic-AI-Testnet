@@ -1,3 +1,4 @@
+
 # Republic AI Testnet — запуск валидатора на Ubuntu 22.04 (с фиксом GLIBC)
 
 > **Проблема:** официальный `republicd` требует **GLIBC ≥ 2.38**, а в Ubuntu 22.04 — **GLIBC 2.35**  
@@ -19,10 +20,13 @@
 - [8. Ключи и адреса (wallet / valoper)](#8-ключи-и-адреса-wallet--valoper)
 - [9. Faucet](#9-faucet)
 - [10. Создание валидатора](#10-создание-валидатора)
-- [11. Автозапуск через systemd (ВАЖНО с wrapper)](#11-автозапуск-через-systemd-важно-с-wrapper)
-- [12. Шпаргалка команд](#12-шпаргалка-команд)
-- [13. Диагностика](#13-диагностика)
-- [14. Типовые ошибки и решения](#14-типовые-ошибки-и-решения)
+- [11. Делегация (self / external)](#11-делегация-self--external)
+- [12. Проверка статуса валидатора](#12-проверка-статуса-валидатора)
+- [13. Validator → Site linking (Keplr)](#13-validator--site-linking-keplr)
+- [14. Автозапуск через systemd (ВАЖНО с wrapper)](#14-автозапуск-через-systemd-важно-с-wrapper)
+- [15. Шпаргалка команд](#15-шпаргалка-команд)
+- [16. Диагностика](#16-диагностика)
+- [17. Типовые ошибки и решения](#17-типовые-ошибки-и-решения)
 
 ---
 
@@ -157,6 +161,9 @@ export REPUBLIC_HOME="/root/.republicd"
 mkdir -p "$REPUBLIC_HOME"
 ```
 
+> ⚠️ Если запускаешь не от root — укажи свой путь, например:
+> `export REPUBLIC_HOME="/home/<user>/.republicd"`
+
 ### 5.2 Init
 
 ```bash
@@ -209,6 +216,9 @@ sed -i -E 's|enable = true|enable = false|' \
   "$REPUBLIC_HOME/config/config.toml"
 ```
 
+> ⚠️ Важно: после отключения statesync перезапусти ноду:
+> `sudo systemctl restart republicd` (если systemd) или останови/запусти вручную.
+
 ---
 
 ## 7. Запуск ноды + проверка статуса
@@ -238,6 +248,13 @@ curl -s http://127.0.0.1:26657/status | jq '.result.sync_info'
 Если создать ключи в `file`, а потом читать в `os` — увидишь:
 `No records were found in keyring`
 
+> ⚠️ `mykey` — это ПРИМЕР. **Придумай своё имя ключа** (например `main`, `validator`, `wallet`) и используй его везде дальше.
+> Посмотреть список ключей:
+>
+> ```bash
+> republicd keys list --home "$REPUBLIC_HOME" --keyring-backend os
+> ```
+
 ### 8.1 Создать ключ
 
 ```bash
@@ -265,29 +282,58 @@ republicd keys show mykey --bech val -a \
 Получите RAI через faucet проекта (обычно Discord).
 Минимум: **1000 RAI + запас на комиссии**.
 
+### 9.1 Проверка баланса (до/после faucet)
+
+> ⚠️ `mykey` — ПРИМЕР. Замените на своё имя ключа.
+
+```bash
+WALLET=$(republicd keys show mykey -a --home "$REPUBLIC_HOME" --keyring-backend os)
+
+republicd query bank balances "$WALLET" \
+  --node tcp://127.0.0.1:26657
+```
+
 ---
 
 ## 10. Создание валидатора
 
+> ⚠️ `YOUR_MONIKER` — замени на свой moniker
+> ⚠️ `mykey` — замени на своё имя ключа
+
 ### 10.1 PubKey валидатора
+
+В некоторых сборках `republicd` команда `tendermint show-validator` может отсутствовать.
+Поэтому даю два варианта.
+
+**Вариант A (если команда есть):**
 
 ```bash
 VAL_PUBKEY=$(republicd tendermint show-validator --home "$REPUBLIC_HOME")
 echo "$VAL_PUBKEY"
 ```
 
-### 10.2 validator.json
+**Вариант B (надёжный, без tendermint):**
+
+```bash
+VAL_PUBKEY=$(jq -r '.pub_key.value' "$REPUBLIC_HOME/config/priv_validator_key.json")
+echo "$VAL_PUBKEY"
+```
+
+### 10.2 validator.json (минимальный self-delegate)
+
+> ⚠️ Номиналы: `arai` — базовый denom сети.
+> 1 RAI = `1000000000000000000arai` (18 знаков).
 
 ```bash
 cat > validator.json <<EOF
 {
   "pubkey":{"@type":"/cosmos.crypto.ed25519.PubKey","key":"$VAL_PUBKEY"},
-  "amount":"1000000000000000000000arai",
+  "amount":"1000000000000000000arai",
   "moniker":"YOUR_MONIKER",
   "commission-rate":"0.10",
   "commission-max-rate":"0.20",
   "commission-max-change-rate":"0.01",
-  "min-self-delegation":"1000"
+  "min-self-delegation":"1"
 }
 EOF
 ```
@@ -300,14 +346,137 @@ republicd tx staking create-validator validator.json \
   --chain-id raitestnet_77701-1 \
   --home "$REPUBLIC_HOME" \
   --keyring-backend os \
+  --node tcp://127.0.0.1:26657 \
   --gas auto --gas-adjustment 1.5 \
-  --fees 350000000000000arai \
+  --fees 20000000000000000arai \
   -y
+```
+
+### 10.4 Проверить, что транзакция попала в блок
+
+> После create-validator на выводе будет `txhash`. Проверяем так:
+
+```bash
+republicd query tx <TXHASH> --node tcp://127.0.0.1:26657
+```
+
+Или ищем событие `create_validator` внутри ответа.
+
+---
+
+## 11. Делегация (self / external)
+
+> ⚠️ `mykey` — ПРИМЕР. Замените на своё имя ключа.
+
+### 11.1 Узнать valoper адрес
+
+```bash
+VALOPER=$(republicd keys show mykey --bech val -a --home "$REPUBLIC_HOME" --keyring-backend os)
+echo "$VALOPER"
+```
+
+### 11.2 Self-delegate (увеличить стейк)
+
+Пример: делегировать 0.9 RAI (оставить часть на комиссии):
+
+```bash
+republicd tx staking delegate "$VALOPER" 900000000000000000arai \
+  --from mykey \
+  --home "$REPUBLIC_HOME" --keyring-backend os \
+  --chain-id raitestnet_77701-1 \
+  --node tcp://127.0.0.1:26657 \
+  --gas auto --gas-adjustment 1.5 \
+  --fees 20000000000000000arai \
+  -y
+```
+
+### 11.3 Проверить делегации на валидатора (своего)
+
+```bash
+DELEGATOR=$(republicd keys show mykey -a --home "$REPUBLIC_HOME" --keyring-backend os)
+
+republicd query staking delegation "$DELEGATOR" "$VALOPER" \
+  --node tcp://127.0.0.1:26657 \
+  --chain-id raitestnet_77701-1
 ```
 
 ---
 
-## 11. Автозапуск через systemd (ВАЖНО с wrapper)
+## 12. Проверка статуса валидатора
+
+> ⚠️ `mykey` — ПРИМЕР. Замените на своё имя ключа.
+
+```bash
+VALOPER=$(republicd keys show mykey --bech val -a \
+  --home "$REPUBLIC_HOME" --keyring-backend os)
+
+republicd query staking validator "$VALOPER" \
+  --node tcp://127.0.0.1:26657 \
+  --chain-id raitestnet_77701-1
+```
+
+Статусы:
+
+* `BOND_STATUS_UNBONDED` — не в активном сете
+* `BOND_STATUS_BONDED` — активный валидатор
+
+Макс. валидаторов / denom:
+
+```bash
+republicd query staking params \
+  --node tcp://127.0.0.1:26657 \
+  --chain-id raitestnet_77701-1
+```
+
+---
+
+## 13. Validator → Site linking (Keplr)
+
+> Цель: привязать валидатор к сайту через Keplr.
+> ⚠️ Частая ошибка на сайте: `This address is not a registered validator`.
+
+### 13.1 Что важно понимать
+
+1. **Keplr показывает `rai1...` (делегаторский адрес)** — это нормально.
+2. Валидатор в сети идентифицируется как **`raivaloper1...`**.
+3. Сайт обычно проверяет, что подключенный кошелёк (`rai1...`) действительно является **делегатором валидатора** (через `create_validator`), и/или просит подписать сообщение.
+
+### 13.2 Чек-лист перед привязкой
+
+1. Нода полностью синхронизирована:
+
+```bash
+curl -s http://127.0.0.1:26657/status | jq -r '.result.sync_info.catching_up'
+```
+
+Должно быть `false`.
+
+2. Валидатор реально зарегистрирован:
+
+```bash
+VALOPER=$(republicd keys show mykey --bech val -a --home "$REPUBLIC_HOME" --keyring-backend os)
+
+republicd query staking validator "$VALOPER" \
+  --node tcp://127.0.0.1:26657 \
+  --chain-id raitestnet_77701-1
+```
+
+Если команда отдаёт `validator:` — значит валидатор существует в сети.
+
+3. В Keplr импортирован **тот же seed**, что и ваш ключ `mykey` (или тот же аккаунт).
+
+### 13.3 Если сайт пишет “не зарегистрирован”
+
+Самые частые причины:
+
+* валидатор ещё не создан (не было успешного `create-validator`)
+* транзакция ещё не подтверждена (проверь `query tx <TXHASH>`)
+* подключили в Keplr **не тот аккаунт** (адрес `rai1...` отличается от `republicd keys show mykey -a`)
+* нода ещё синкается, или сайт догоняет индекс (в тестнете бывает задержка)
+
+---
+
+## 14. Автозапуск через systemd (ВАЖНО с wrapper)
 
 Критично: systemd должен запускать **wrapper** `/usr/local/bin/republicd`,
 а не сырой бинарник, иначе снова будет проблема с glibc.
@@ -346,7 +515,7 @@ systemctl status republicd --no-pager -l
 
 ---
 
-## 12. Шпаргалка команд
+## 15. Шпаргалка команд
 
 ### Статус ноды
 
@@ -387,11 +556,24 @@ ss -ltnp | grep 26657 || true
 grep -nE 'persistent_peers|seeds' "$REPUBLIC_HOME/config/config.toml"
 ```
 
+### Баланс (быстро)
+
+```bash
+republicd query bank balances <rai1-address> --node tcp://127.0.0.1:26657
+```
+
+### Получить свои адреса (rai1 / raivaloper1)
+
+```bash
+republicd keys show <your_key_name> -a --home "$REPUBLIC_HOME" --keyring-backend os
+republicd keys show <your_key_name> --bech val -a --home "$REPUBLIC_HOME" --keyring-backend os
+```
+
 ---
 
-## 13. Диагностика
+## 16. Диагностика
 
-### 13.1 RPC “connection refused”
+### 16.1 RPC “connection refused”
 
 Если:
 `dial tcp 127.0.0.1:26657: connect: connection refused`
@@ -405,7 +587,7 @@ systemctl status republicd --no-pager -l
 journalctl -u republicd -n 80 --no-pager -l
 ```
 
-### 13.2 Проверка, что wrapper корректный
+### 16.2 Проверка, что wrapper корректный
 
 ```bash
 head -n 5 /usr/local/bin/republicd
@@ -413,9 +595,24 @@ file /usr/local/bin/republicd.bin
 ls -lah /opt/glibc-2.39/lib/ld-linux-x86-64.so.2
 ```
 
+### 16.3 “Валидатор не найден” — быстрый разбор
+
+1. Проверить, что create-validator успешен:
+
+```bash
+republicd query tx <TXHASH> --node tcp://127.0.0.1:26657
+```
+
+2. Проверить valoper:
+
+```bash
+VALOPER=$(republicd keys show mykey --bech val -a --home "$REPUBLIC_HOME" --keyring-backend os)
+republicd query staking validator "$VALOPER" --node tcp://127.0.0.1:26657 --chain-id raitestnet_77701-1
+```
+
 ---
 
-## 14. Типовые ошибки и решения
+## 17. Типовые ошибки и решения
 
 ### ❌ `GLIBC_2.38 not found`
 
@@ -462,6 +659,17 @@ sudo systemctl restart republicd
 
 ---
 
+### ❌ `validator ... not found`
+
+Причина: валидатор ещё не создан / tx не подтверждён / используешь не тот valoper.
+✅ Проверь txhash:
+
+```bash
+republicd query tx <TXHASH> --node tcp://127.0.0.1:26657
+```
+
+---
+
 ### ❌ `auth failure: conn.ID ... mismatch`
 
 Обычно это проблема с конкретным peer в persistent peers.
@@ -474,5 +682,3 @@ sudo systemctl restart republicd
 
 Чат: [https://t.me/nod3r_team](https://t.me/nod3r_team)
 Бот: [https://t.me/wiki_nod3r_bot](https://t.me/wiki_nod3r_bot)
-
----
